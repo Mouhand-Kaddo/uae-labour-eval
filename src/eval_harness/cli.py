@@ -8,6 +8,8 @@ from pathlib import Path
 lazy import httpx
 
 from eval_harness.config import Config, ConfigError, load_config
+lazy from eval_harness.ask import AskAborted, ask_question, format_ask_outcome
+lazy from eval_harness.benchmark_site import generate_site
 lazy from eval_harness.budget import remaining_budget
 lazy from eval_harness.compare import compare_runs
 lazy from eval_harness.embeddings import EmbedAborted, EmbedRefused, embed_corpus
@@ -15,6 +17,7 @@ lazy from eval_harness.fetch import FetchError, fetch_sources
 lazy from eval_harness.gate import ThresholdsError, gate, gate_table, load_thresholds
 lazy from eval_harness.ingest import IngestError, ingest
 lazy from eval_harness.judge_check import (
+    JudgeCheckAborted,
     JudgeCheckError,
     judge_agreement,
     judge_pending,
@@ -26,6 +29,7 @@ lazy from eval_harness.openrouter import OpenRouterClient, OpenRouterError
 lazy from eval_harness.report import ReportError, read_run, write_report
 lazy from eval_harness.report_stats import report_numbers
 lazy from eval_harness.runner import RunRefused, run_eval
+lazy from eval_harness.search import VALID_SEARCH_MODES
 
 EXIT_GATE_FAILED = 1
 EXIT_REFUSED = 2
@@ -46,14 +50,17 @@ def main(argv: list[str] | None = None, transport: httpx.BaseTransport | None = 
 
     if args.command == "report":
         return _report(config, args.run, args.out)
+    if args.command == "site":
+        return _site(config, args)
     if args.command == "gate":
         return _gate(config, args.run)
     if args.command == "compare":
         return _compare(config, args.run_a, args.run_b)
     if args.command == "judge-agreement":
-        return _judge_agreement(config)
+        verdicts = None if args.verdicts is None else Path(args.verdicts)
+        return _judge_agreement(config, verdicts)
     if args.command == "judge-check" and args.action == "sample":
-        return _judge_check_sample(config, args.runs, args.size, args.seed)
+        return _judge_check_sample(config, args.runs, args.size, args.seed, args.include_calc)
     api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     if not api_key:
         print("error: OPENROUTER_API_KEY is not set", file=sys.stderr)
@@ -64,8 +71,13 @@ def main(argv: list[str] | None = None, transport: httpx.BaseTransport | None = 
         return _budget(config, client)
     if args.command == "embed":
         return _embed(config, client)
+    if args.command == "ask":
+        return _ask(config, client, args)
     if args.command == "judge-check":
-        return _judge_check_judge(config, client, args.limit)
+        verdicts = None if args.verdicts is None else Path(args.verdicts)
+        return _judge_check_judge(
+            config, client, args.limit, args.model, verdicts, args.force, args.workers
+        )
 
     try:
         run = run_eval(
@@ -76,6 +88,10 @@ def main(argv: list[str] | None = None, transport: httpx.BaseTransport | None = 
             case_ids=args.case,
             limit=args.limit,
             repeats=args.repeats,
+            search_mode=args.search_mode,
+            pack_tools=not args.no_pack_tools,
+            citation_guard=not args.no_citation_guard,
+            workers=args.workers,
         )
     except (RunRefused, OpenRouterError) as exc:
         print(f"run refused: {exc}", file=sys.stderr)
@@ -122,6 +138,19 @@ def _embed(config: Config, client: OpenRouterClient) -> int:
     return 0
 
 
+def _ask(config: Config, client: OpenRouterClient, args: argparse.Namespace) -> int:
+    try:
+        outcome = ask_question(config, client, question=args.question, model_id=args.model)
+    except AskAborted as exc:
+        print(f"ask aborted: {exc}", file=sys.stderr)
+        return EXIT_ABORTED
+    except (RunRefused, OpenRouterError) as exc:
+        print(f"ask refused: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    print(format_ask_outcome(outcome, show_trace=args.show_trace))
+    return 0
+
+
 def _budget(config: Config, client: OpenRouterClient) -> int:
     ledger_total = Ledger(config.ledger_path).total()
     print(f"ledger total USD {ledger_total:.6f}")
@@ -153,6 +182,27 @@ def _report(config: Config, run: str, out: str | None) -> int:
     return 0
 
 
+def _site(config: Config, args: argparse.Namespace) -> int:
+    try:
+        run_dirs = [_run_dir(config, run) for run in args.runs]
+        ablation_dirs = [_run_dir(config, run) for run in (args.ablations or [])]
+        judge_comparison = None if args.judge_comparison is None else Path(args.judge_comparison)
+        assets_dir = None if args.assets_out is None else Path(args.assets_out)
+        index = generate_site(
+            run_dirs,
+            Path(args.out),
+            pack=config.pack,
+            ablation_dirs=ablation_dirs,
+            judge_comparison_path=judge_comparison,
+            assets_dir=assets_dir,
+        )
+    except (ReportError, ThresholdsError, OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_REFUSED
+    print(f"site written to {index}")
+    return 0
+
+
 def _gate(config: Config, run: str) -> int:
     try:
         thresholds = load_thresholds(config.pack)
@@ -180,10 +230,16 @@ def _compare(config: Config, run_a: str, run_b: str) -> int:
     return 0
 
 
-def _judge_check_sample(config: Config, runs: list[str], size: int, seed: int) -> int:
+def _judge_check_sample(
+    config: Config, runs: list[str], size: int, seed: int, include_calc: bool = False
+) -> int:
     try:
         items = sample_check_set(
-            config, [_run_dir(config, run) for run in runs], size=size, seed=seed
+            config,
+            [_run_dir(config, run) for run in runs],
+            size=size,
+            seed=seed,
+            include_calc=include_calc,
         )
     except (ReportError, JudgeCheckError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -199,9 +255,28 @@ def _judge_check_sample(config: Config, runs: list[str], size: int, seed: int) -
     return 0
 
 
-def _judge_check_judge(config: Config, client: OpenRouterClient, limit: int | None) -> int:
+def _judge_check_judge(
+    config: Config,
+    client: OpenRouterClient,
+    limit: int | None,
+    model_id: str | None,
+    verdicts_path: Path | None,
+    force: bool,
+    workers: int,
+) -> int:
     try:
-        judged, spend = judge_pending(config, client, limit=limit)
+        judged, spend = judge_pending(
+            config,
+            client,
+            limit=limit,
+            model_id=model_id,
+            verdicts_path=verdicts_path,
+            force=force,
+            workers=workers,
+        )
+    except JudgeCheckAborted as exc:
+        print(f"{exc}", file=sys.stderr)
+        return EXIT_ABORTED
     except (JudgeCheckError, OpenRouterError) as exc:
         print(f"judge-check refused: {exc}", file=sys.stderr)
         return EXIT_REFUSED
@@ -209,9 +284,13 @@ def _judge_check_judge(config: Config, client: OpenRouterClient, limit: int | No
     return 0
 
 
-def _judge_agreement(config: Config) -> int:
+def _judge_agreement(config: Config, verdicts_path: Path | None) -> int:
     try:
-        result = judge_agreement(config.pack)
+        result = judge_agreement(
+            config.pack,
+            verdicts_path=verdicts_path,
+            write_agreement=verdicts_path is None,
+        )
     except JudgeCheckError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_REFUSED
@@ -219,8 +298,8 @@ def _judge_agreement(config: Config) -> int:
         f"{result['n']} labelled decisions with a judge verdict across {result['items']} items; "
         f"{result['unlabelled']} unlabelled, {result['unjudged']} without a judge verdict"
     )
-    print("| Rubric | Criterion | n | Agreement | Kappa | Trust |")
-    print("|---|---|---|---|---|---|")
+    print("| Rubric | Criterion | n | Agreement | Kappa | AC1 | TPR | TNR | Trust |")
+    print("|---|---|---|---|---|---|---|---|---|")
     for name, rubric in result["rubrics"].items():
         for criterion, measured in rubric["criteria"].items():
             print(f"| {name} | {criterion} | {_measured(measured)} | |")
@@ -233,11 +312,24 @@ def _judge_agreement(config: Config) -> int:
 
 
 def _measured(measured: dict) -> str:
-    agreement, kappa = measured["agreement"], measured["kappa"]
-    return (
-        f"{measured['n']} | {'n/a' if agreement is None else f'{agreement:.0%}'} | "
-        f"{'n/a' if kappa is None else f'{kappa:.2f}'}"
+    return " | ".join(
+        [
+            str(measured["n"]),
+            _pct_or_na(measured.get("agreement")),
+            _float_or_na(measured.get("kappa")),
+            _float_or_na(measured.get("ac1")),
+            _pct_or_na(measured.get("tpr")),
+            _pct_or_na(measured.get("tnr")),
+        ]
     )
+
+
+def _pct_or_na(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.0%}"
+
+
+def _float_or_na(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.2f}"
 
 
 def _positive_int(value: str) -> int:
@@ -260,6 +352,35 @@ def _parser() -> argparse.ArgumentParser:
     )
     run.add_argument("--limit", type=_positive_int, help="run at most N cases")
     run.add_argument("--repeats", type=_positive_int, default=1, help="run each case K times")
+    run.add_argument(
+        "--search-mode",
+        choices=list(VALID_SEARCH_MODES),
+        default="hybrid",
+        help="retrieval ranking mode (default: hybrid)",
+    )
+    run.add_argument(
+        "--no-pack-tools",
+        action="store_true",
+        help="disable domain calculation tools (ablation)",
+    )
+    run.add_argument(
+        "--no-citation-guard",
+        action="store_true",
+        help="disable unread-citation final_answer bounce-back (ablation)",
+    )
+    run.add_argument(
+        "--workers",
+        type=_positive_int,
+        default=1,
+        help="number of concurrent case worker threads (default: 1)",
+    )
+
+    ask = commands.add_parser("ask", help="ask the agent one interactive question (paid)")
+    ask.add_argument("question", help="question in English or Arabic")
+    ask.add_argument("--model", help="OpenRouter model ID (default: agent model from config)")
+    ask.add_argument(
+        "--show-trace", action="store_true", help="print retrieved chunks and tool calls"
+    )
 
     commands.add_parser("fetch", help="download the manifest's sources and verify their SHA-256")
     commands.add_parser("ingest", help="chunk the fetched sources into the search index")
@@ -272,6 +393,13 @@ def _parser() -> argparse.ArgumentParser:
         "--out",
         help="folder to write the report into (default: <run>/report), e.g. reports/<run-id>",
     )
+
+    site = commands.add_parser("site", help="write a static multi-model benchmark portal")
+    site.add_argument("runs", nargs="+", help="run IDs under runs_dir, or paths to run directories")
+    site.add_argument("--out", required=True, help="output folder for the static site")
+    site.add_argument("--ablations", nargs="*", help="optional ablation run IDs or paths")
+    site.add_argument("--judge-comparison", help="optional JSON file of candidate judge metrics")
+    site.add_argument("--assets-out", help="optional folder for standalone SVG charts")
 
     gate_command = commands.add_parser(
         "gate", help="check a run against the pack's thresholds; exit 1 if any is missed"
@@ -290,9 +418,27 @@ def _parser() -> argparse.ArgumentParser:
     sample.add_argument("runs", nargs="+", help="run IDs under runs_dir, or run directories")
     sample.add_argument("--size", type=_positive_int, default=40, help="real answers to draw")
     sample.add_argument("--seed", type=int, default=18, help="random seed for the draw")
+    sample.add_argument(
+        "--include-calc",
+        action="store_true",
+        help="also sample calc traces (with tool outputs) into the grounding stratum",
+    )
     judge = actions.add_parser("judge", help="ask the judge about items with no verdict (paid)")
     judge.add_argument("--limit", type=_positive_int, help="judge at most N items")
-    commands.add_parser(
-        "judge-agreement", help="compare the owner's labels with the judge (raw and kappa)"
+    judge.add_argument("--model", help="override judge model ID")
+    judge.add_argument("--verdicts", help="write candidate verdicts to a separate JSON path")
+    judge.add_argument("--force", action="store_true", help="re-judge items even if already judged")
+    judge.add_argument(
+        "--workers",
+        type=_positive_int,
+        default=1,
+        help="number of concurrent judge worker threads (default: 1)",
+    )
+
+    agr = commands.add_parser(
+        "judge-agreement", help="compare the owner's labels with the judge (raw, kappa, AC1)"
+    )
+    agr.add_argument(
+        "--verdicts", help="optional alternate verdicts JSON to score non-destructively"
     )
     return parser

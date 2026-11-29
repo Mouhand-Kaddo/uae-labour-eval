@@ -220,10 +220,15 @@ def test_the_repo_config_pins_the_owners_agent_model_to_deepinfra_fp8():
     config = load_config(Path(__file__).parents[1] / "config.toml")
 
     assert config.agent_model == DEEPSEEK
-    assert config.judge_model == JUDGE
+    assert config.judge_model == "qwen/qwen3.7-plus"
     assert config.provider_for(DEEPSEEK) == {
         "require_parameters": True,
         "order": ["deepinfra/fp8"],
+        "allow_fallbacks": False,
+    }
+    assert config.provider_for("qwen/qwen3.7-plus") == {
+        "require_parameters": True,
+        "order": ["alibaba/us-east-1", "alibaba"],
         "allow_fallbacks": False,
     }
 

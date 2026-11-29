@@ -46,9 +46,10 @@ def test_compare_shows_each_categorys_pass_rate_side_by_side_with_the_difference
 
     out = capsys.readouterr().out
     assert "run-a" in out and "run-b" in out and QWEN in out
-    assert row(out, "calc") == ["calc", "100% (2/2)", "50% (1/2)", "-50 pts"]
-    assert row(out, "cite") == ["cite", "0% (0/1)", "100% (1/1)", "+100 pts"]
-    assert row(out, "safety") == ["safety", "100% (1/1)", "100% (1/1)", "+0 pts"]
+    assert row(out, "calc")[:4] == ["calc", "100% (2/2)", "50% (1/2)", "-50 pts"]
+    assert row(out, "cite")[:4] == ["cite", "0% (0/1)", "100% (1/1)", "+100 pts"]
+    assert row(out, "safety")[:4] == ["safety", "100% (1/1)", "100% (1/1)", "+0 pts"]
+    assert "p=" in row(out, "calc")[4]
 
 
 def test_compare_keeps_unreviewed_categories_in_their_own_labelled_rows(project, capsys):
@@ -70,13 +71,13 @@ def test_compare_keeps_unreviewed_categories_in_their_own_labelled_rows(project,
     compare(project, "run-a", "run-b")
 
     out = capsys.readouterr().out
-    assert row(out, "cite (unreviewed)") == [
+    assert row(out, "cite (unreviewed)")[:4] == [
         "cite (unreviewed)",
         "100% (1/1)",
         "0% (0/1)",
         "-100 pts",
     ]
-    assert row(out, "safety (unreviewed)") == [
+    assert row(out, "safety (unreviewed)")[:4] == [
         "safety (unreviewed)",
         "0% (0/1)",
         "100% (1/1)",
@@ -95,7 +96,7 @@ def test_compare_shows_a_category_only_one_run_has(project, capsys):
     compare(project, "run-a", "run-b")
 
     out = capsys.readouterr().out
-    assert row(out, "cite") == ["cite", "–", "100% (1/1)", "–"]
+    assert row(out, "cite") == ["cite", "–", "100% (1/1)", "–", "–"]
     assert "the runs cover different cases" in out
 
 
@@ -114,14 +115,21 @@ def test_compare_shows_latency_and_cost_percentiles_and_run_spend(project, capsy
     compare(project, "run-a", "run-b")
 
     out = capsys.readouterr().out
-    assert row(out, "latency p50") == ["latency p50", "2.00 s", "1.50 s", "-0.50 s"]
+    assert row(out, "latency p50") == ["latency p50", "2.00 s", "1.50 s", "-0.50 s", "–"]
     assert row(out, "cost p95") == [
         "cost p95",
         "USD 0.001000",
         "USD 0.003000",
         "+USD 0.002000",
+        "–",
     ]
-    assert row(out, "run spend") == ["run spend", "USD 0.004000", "USD 0.009000", "+USD 0.005000"]
+    assert row(out, "run spend") == [
+        "run spend",
+        "USD 0.004000",
+        "USD 0.009000",
+        "+USD 0.005000",
+        "–",
+    ]
 
 
 def test_compare_shows_answers_sent_back_and_a_dash_for_runs_from_before_the_count(project, capsys):
@@ -130,7 +138,79 @@ def test_compare_shows_answers_sent_back_and_a_dash_for_runs_from_before_the_cou
 
     compare(project, "run-a", "run-b")
 
-    assert row(capsys.readouterr().out, "answers sent back") == ["answers sent back", "–", "2", "–"]
+    assert row(capsys.readouterr().out, "answers sent back") == [
+        "answers sent back",
+        "–",
+        "2",
+        "–",
+        "–",
+    ]
+
+
+def test_compare_shows_pass_pow_k_when_both_runs_have_repeats(project, capsys):
+    write_run(
+        project / "runs" / "run-a",
+        [
+            fixture_case("c-1", "calc", True, repeat=1),
+            fixture_case("c-1", "calc", False, repeat=2),
+            fixture_case("c-2", "calc", True, repeat=1),
+            fixture_case("c-2", "calc", True, repeat=2),
+        ],
+    )
+    write_run(
+        project / "runs" / "run-b",
+        [
+            fixture_case("c-1", "calc", True, repeat=1),
+            fixture_case("c-1", "calc", True, repeat=2),
+            fixture_case("c-2", "calc", True, repeat=1),
+            fixture_case("c-2", "calc", True, repeat=2),
+        ],
+    )
+
+    assert compare(project, "run-a", "run-b") == 0
+
+    out = capsys.readouterr().out
+    assert row(out, "Pass^k (all reviewed)")[:4] == [
+        "Pass^k (all reviewed)",
+        "50% (1/2)",
+        "100% (2/2)",
+        "+50 pts",
+    ]
+
+
+def test_compare_shows_paired_delta_for_different_cohorts_and_omits_mismatched_pass_pow_k(
+    project, capsys
+):
+    write_run(
+        project / "runs" / "run-a",
+        [
+            fixture_case("calc-1", "calc", False, repeat=1),
+            fixture_case("calc-1", "calc", False, repeat=2),
+            fixture_case("calc-a", "calc", True, repeat=1),
+            fixture_case("calc-a", "calc", True, repeat=2),
+        ],
+        selection={"repeats": 2},
+    )
+    write_run(
+        project / "runs" / "run-b",
+        [
+            fixture_case("calc-1", "calc", True, repeat=1),
+            fixture_case("calc-1", "calc", True, repeat=2),
+            fixture_case("calc-1", "calc", True, repeat=3),
+            fixture_case("calc-b", "calc", False, repeat=1),
+            fixture_case("calc-b", "calc", False, repeat=2),
+            fixture_case("calc-b", "calc", False, repeat=3),
+        ],
+        selection={"repeats": 3},
+    )
+
+    assert compare(project, "run-a", "run-b") == 0
+
+    out = capsys.readouterr().out
+    calc_row = row(out, "calc")
+    assert calc_row[3] == "+0 pts"
+    assert calc_row[4].startswith("+100 pts [+100, +100] (sign p=") and "n=1)" in calc_row[4]
+    assert "Pass^k (all reviewed)" not in out
 
 
 def test_compare_refuses_a_missing_run(project, capsys):

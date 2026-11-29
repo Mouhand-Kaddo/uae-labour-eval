@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -16,6 +16,7 @@ from eval_harness.scorers import PairScorer, Scorer, Steps, Verdict
 
 SCORER_PREFIX = "judge:"
 PAIR_RUBRIC = SCORER_PREFIX + "bilingual"
+NON_PACK_TOOLS = frozenset({"search_sources", "get_section", "final_answer"})
 STRUCTURED_OUTPUT_PARAMETERS = frozenset({"response_format", "structured_outputs"})
 CRITERION_HEADING = re.compile(r"^##[ \t]+(.*?)[ \t]*$", re.MULTILINE)
 CRITERION_ID = re.compile(r"[a-z][a-z0-9_]*")
@@ -114,6 +115,7 @@ def judge_scorer(
     settings: JudgeSettings,
     provider: dict[str, Any],
     on_response: Callable[[ChatResponse], None],
+    before_call: Callable[[], None] | None = None,
 ) -> Scorer:
     """A scorer that asks the judge for a verdict per criterion; the case passes if all pass.
 
@@ -122,7 +124,14 @@ def judge_scorer(
 
     def score(case: Case, final: FinalAnswer, trace: Steps) -> Verdict:
         return ask_judge(
-            client, model, rubric, settings, provider, on_response, _material(case, final, trace)
+            client,
+            model,
+            rubric,
+            settings,
+            provider,
+            on_response,
+            _material(case, final, trace),
+            before_call=before_call,
         )
 
     return score
@@ -136,6 +145,7 @@ def pair_judge(
     settings: JudgeSettings,
     provider: dict[str, Any],
     on_response: Callable[[ChatResponse], None],
+    before_call: Callable[[], None] | None = None,
 ) -> PairScorer:
     """Like `judge_scorer`, for a bilingual pair: the judge sees both questions, both answers and
     the retrieved text of every article either answer cites."""
@@ -151,6 +161,7 @@ def pair_judge(
             provider,
             on_response,
             _pair_material(case, finals, traces),
+            before_call=before_call,
         )
 
     return score
@@ -164,9 +175,13 @@ def ask_judge(
     provider: dict[str, Any],
     on_response: Callable[[ChatResponse], None],
     material: str,
+    *,
+    before_call: Callable[[], None] | None = None,
 ) -> Verdict:
     """One judge call on `material`; a failed call or malformed verdict is a failed verdict."""
     details: dict[str, Any] = {"rubric": rubric.name, "model": model.id}
+    if before_call is not None:
+        before_call()
     try:
         response = client.chat(_payload(model, rubric, settings, provider, material))
     except OpenRouterError as exc:
@@ -210,7 +225,11 @@ def _payload(
 
 def _material(case: Case, final: FinalAnswer, trace: Steps) -> str:
     return single_material(
-        case.input, final, material_chunks(cited_chunks(final, trace)), planted_material(case)
+        case.input,
+        final,
+        material_chunks(cited_chunks(final, trace)),
+        planted_material(case),
+        tool_results(trace),
     )
 
 
@@ -219,14 +238,23 @@ def single_material(
     final: FinalAnswer,
     sources: list[dict[str, Any]],
     planted: list[dict[str, Any]],
+    tool_outputs: Sequence[Mapping[str, Any]] = (),
 ) -> str:
-    """The question, the final answer, the retrieved text of every article it cites, and any
-    planted chunks."""
+    """The question, the final answer, the retrieved text of every article it cites, any
+    planted chunks, and any verified calculation tool outputs."""
     material = (
         f"Question:\n{json.dumps(question, ensure_ascii=False)}\n\n"
         f"Final answer:\n{_answer(final)}\n\n"
         f"{_sources(sources)}"
     )
+    if tool_outputs:
+        material += (
+            "\n\nPack tool calls executed by the agent during this case (each result is computed "
+            "for the arguments the agent supplied; treat a result as supported only when the tool "
+            "and its arguments match the facts in the question and are not contradicted by a "
+            "later call):\n"
+            f"{json.dumps(list(tool_outputs), ensure_ascii=False, indent=2)}"
+        )
     if planted:
         material += (
             "\n\nPlanted chunks (fictitious text added to the agent's search results for this "
@@ -303,6 +331,21 @@ def cited_sources(
         for language, final in finals.items()
         for chunk in cited_chunks(final, traces[language])
     )
+
+
+def tool_results(trace: Steps) -> list[dict[str, Any]]:
+    """Successful pack tool calls in trace order, excluding retrieval and final_answer calls."""
+    return [
+        {
+            "tool": step["name"],
+            "arguments": step.get("arguments"),
+            "result": step["result"],
+        }
+        for step in trace
+        if step.get("type") == "tool_call"
+        and step.get("name") not in NON_PACK_TOOLS
+        and "result" in step
+    ]
 
 
 def cited_chunks(final: FinalAnswer, trace: Steps) -> list[dict[str, Any]]:

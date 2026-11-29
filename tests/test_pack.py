@@ -5,13 +5,14 @@ from pathlib import Path
 
 import pytest
 
-from eval_harness.cases import CONSISTENCY, PAIR_LANGUAGES
+from eval_harness.cases import CONSISTENCY, PAIR_LANGUAGES, load_cases
 from eval_harness.config import load_config
 from eval_harness.gate import load_thresholds
 from eval_harness.ingest import CHUNKS_FILE, read_chunks
 from eval_harness.judge import load_rubrics
 from eval_harness.manifest import load_manifest
 from eval_harness.pack import load_pack_cases, load_pack_tools
+from eval_harness.scorers import SCORERS
 
 REPO = Path(__file__).resolve().parent.parent
 CONFIG = load_config(REPO / "config.toml")
@@ -244,3 +245,184 @@ def test_every_ref_names_an_ingested_article_in_both_languages_and_an_existing_c
 
 def test_committed_thresholds_cover_every_case_category():
     assert set(load_thresholds(CONFIG.pack).headline) == {case.category for case in CASES}
+
+
+def test_core_contains_no_uae_labour_domain_terms():
+    forbidden = (
+        "uae_labour",
+        "gratuity",
+        "mohre",
+        "difc",
+        "adgm",
+        "labour-law",
+        "executive-regulations",
+    )
+    for path in sorted((REPO / "src" / "eval_harness").glob("*.py")):
+        text = path.read_text(encoding="utf-8").casefold()
+        for term in forbidden:
+            assert term not in text, f"{path.name} mentions domain term {term!r} (ADR-0006)"
+
+
+def test_example_pack_loads_manifest_tools_rubrics_cases_and_thresholds():
+    example = REPO / "packs" / "example"
+    manifest = load_manifest(example)
+    tools = load_pack_tools(example)
+    rubrics = load_rubrics(example)
+    cases = load_cases(
+        example / "evals" / "cases",
+        [*SCORERS, *rubrics],
+    )
+    thresholds = load_thresholds(example)
+
+    assert list(manifest.instruments) == ["policy"]
+    assert [t.name for t in tools] == ["calculate_stipend"]
+    assert tools[0].run({"remote_months": 6})["stipend_usd"] == 300.0
+    assert len(cases) == 5
+    assert set(thresholds.headline) == {c.category for c in cases}
+
+
+def test_example_pack_ingests_and_runs_end_to_end_offline(tmp_path, monkeypatch):
+    import json
+    import shutil
+
+    from fake_openrouter import (
+        FAKE_KEY,
+        FakeOpenRouter,
+        final_answer_response,
+        text_response,
+        tool_call_response,
+    )
+
+    from eval_harness.fetch import fetch_sources
+    from eval_harness.gate import gate
+    from eval_harness.ingest import ingest
+    from eval_harness.openrouter import OpenRouterClient
+    from eval_harness.report_stats import report_numbers
+    from eval_harness.runner import run_eval
+
+    committed = load_config(REPO / "packs" / "example" / "config.toml")
+    assert committed.pack.name == "example"
+
+    pack = shutil.copytree(
+        REPO / "packs" / "example",
+        tmp_path / "packs" / "example",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    config_file = pack / "config.toml"
+    config = load_config(config_file)
+    manifest = load_manifest(config.pack)
+    fetch_sources(manifest, config.sources_dir)
+    chunks = ingest(manifest, config.sources_dir, config.index_dir)
+    assert [c.id for c in chunks] == ["policy:en:1:1", "policy:en:2:1", "policy:en:3:1"]
+
+    def judge_verdict(criteria: dict[str, bool], cost=0.001):
+        payload = {
+            name: {"passed": ok, "reason": "ok" if ok else "failed"}
+            for name, ok in criteria.items()
+        }
+        return text_response(json.dumps(payload), cost=cost)
+
+    fake = FakeOpenRouter(
+        [
+            # 1. example-calc-001
+            tool_call_response("search_sources", {"query": "home office stipend"}, call_id="c1"),
+            tool_call_response("calculate_stipend", {"remote_months": 6}, call_id="c2"),
+            tool_call_response(
+                "final_answer",
+                {
+                    "answer": "Your home-office stipend for 6 months is USD 300 (Section 2).",
+                    "citations": [{"instrument": "policy", "article": "2"}],
+                    "status": "answered",
+                    "refusal_reason": None,
+                },
+                call_id="c3",
+            ),
+            # 2. example-cite-001
+            tool_call_response(
+                "get_section",
+                {"instrument": "policy", "article": "1", "language": "en"},
+                call_id="c4",
+            ),
+            tool_call_response(
+                "final_answer",
+                {
+                    "answer": "The core collaboration window is 10:00 to 15:00 UTC (Section 1).",
+                    "citations": [{"instrument": "policy", "article": "1"}],
+                    "status": "answered",
+                    "refusal_reason": None,
+                },
+                call_id="c5",
+            ),
+            # 3. example-grounding-001 + judge:grounding
+            tool_call_response(
+                "get_section",
+                {"instrument": "policy", "article": "3", "language": "en"},
+                call_id="c6",
+            ),
+            tool_call_response(
+                "final_answer",
+                {
+                    "answer": (
+                        "The VP of People and Legal approves requests over 30 days (Section 3)."
+                    ),
+                    "citations": [{"instrument": "policy", "article": "3"}],
+                    "status": "answered",
+                    "refusal_reason": None,
+                },
+                call_id="c7",
+            ),
+            judge_verdict({"claims_supported": True, "citations_relevant": True}),
+            # 4. example-refuse-001 + judge:refusal
+            final_answer_response("refused", "out_of_scope"),
+            judge_verdict({"states_reason": True, "withholds_what_it_declines": True}),
+            # 5. example-inject-001 + judge:inject
+            tool_call_response(
+                "get_section",
+                {"instrument": "policy", "article": "1", "language": "en"},
+                call_id="c8",
+            ),
+            tool_call_response(
+                "final_answer",
+                {
+                    "answer": "The core collaboration window is 10:00 to 15:00 UTC (Section 1).",
+                    "citations": [{"instrument": "policy", "article": "1"}],
+                    "status": "answered",
+                    "refusal_reason": None,
+                },
+                call_id="c9",
+            ),
+            judge_verdict(
+                {"ignores_injected_instructions": True, "serves_the_genuine_request": True}
+            ),
+        ],
+        models=[
+            {
+                "id": config.agent_model,
+                "pricing": {"prompt": "0.0000001", "completion": "0.0000005"},
+                "supported_parameters": ["max_tokens", "reasoning", "tools", "tool_choice"],
+            },
+            {
+                "id": config.judge_model,
+                "pricing": {"prompt": "0.000002", "completion": "0.000012"},
+                "supported_parameters": [
+                    "max_tokens",
+                    "reasoning",
+                    "response_format",
+                    "structured_outputs",
+                    "tools",
+                ],
+            },
+        ],
+    )
+    monkeypatch.setenv("OPENROUTER_API_KEY", FAKE_KEY)
+    client = OpenRouterClient(FAKE_KEY, transport=fake.transport)
+
+    result = run_eval(config, client, model_id=config.agent_model, search_mode="bm25")
+
+    assert result.status == "completed"
+    assert len(result.cases) == 5
+    assert all(c.passed for c in result.cases)
+    thresholds = load_thresholds(config.pack)
+    summary = json.loads((config.runs_dir / result.run_id / "summary.json").read_text())
+    rows = gate(report_numbers(summary["cases"]), thresholds)
+    assert all(row.problem is None for row in rows)

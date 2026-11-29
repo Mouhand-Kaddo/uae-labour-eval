@@ -1,12 +1,14 @@
 """The runner: resolve prices, select cases, ask the budget guard, run, score, record."""
 
+import concurrent.futures
 import itertools
 import json
 import secrets
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Collection
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -52,10 +54,16 @@ from eval_harness.scorers import (
     score_case,
     score_pair,
 )
-from eval_harness.search import SearchIndex, search_tools
+from eval_harness.search import VALID_SEARCH_MODES, SearchIndex, search_tools
 from eval_harness.trace import Trace
 
 ASSUMED_TOKENS_PER_SEARCH_QUERY = 64
+NON_OUTCOME_SCORERS = frozenset({"status", "answer_language", "tool_call"})
+NO_PACK_TOOLS_NOTE = (
+    "\n\nAblation note: domain calculation tools are disabled for this run; only the retrieval "
+    "tools and final_answer are available. Compute figures directly from the retrieved text "
+    "rather than refusing for lack of a calculation tool."
+)
 
 
 class RunRefused(Exception):
@@ -99,30 +107,98 @@ def run_eval(
     case_ids: list[str] | None = None,
     limit: int | None = None,
     repeats: int = 1,
+    search_mode: str = "hybrid",
+    pack_tools: bool = True,
+    citation_guard: bool = True,
+    workers: int = 1,
     echo: Callable[[str], None] = print,
 ) -> RunResult:
     """Run the selected cases against one model. Raises RunRefused if the guard says no."""
-    plan = _plan(config, client, model_id, category, case_ids, limit)
+    if search_mode not in VALID_SEARCH_MODES:
+        raise RunRefused(
+            f"search_mode must be one of {list(VALID_SEARCH_MODES)}, got {search_mode!r}"
+        )
+    if workers < 1:
+        raise RunRefused(f"workers must be at least 1, got {workers}")
+    plan = _plan(
+        config,
+        client,
+        model_id,
+        category,
+        case_ids,
+        limit,
+        search_mode=search_mode,
+        pack_tools=pack_tools,
+    )
     ledger = Ledger(config.ledger_path)
     ledger_total = ledger.total()
-    estimate = _estimate(config, plan, ledger, category, repeats)
-    key_usage, remaining_usd, reason = _ask_guard(config, client, estimate, ledger_total)
+    estimate = _estimate(config, plan, ledger, category, repeats, search_mode=search_mode)
+    key_usage, remaining_usd, reason = ask_guard(config, client, estimate, ledger_total)
     echo(f"budget ok: {reason}")
 
     started_at = datetime.now(UTC)
     run_id = f"{started_at:%Y%m%dT%H%M%SZ}-{secrets.token_hex(3)}"
     run_dir = config.runs_dir / run_id
     spend = _Spend(ledger, run_id, remaining_usd)
-    run = _Run(client, config, plan, spend, run_dir)
+    run = _Run(
+        client,
+        config,
+        plan,
+        spend,
+        run_dir,
+        search_mode=search_mode,
+        citation_guard=citation_guard,
+    )
+    planned_runs = len(plan.cases) * repeats
     results: list[CaseResult] = []
     status = "completed"
-    for repeat, case in itertools.product(range(1, repeats + 1), plan.cases):
-        result, crossed = run.case(case, repeat)
-        results.append(result)
-        if crossed:
-            status = "aborted"
-            break
-        echo(_case_line(result))
+    if workers == 1:
+        for repeat, case in itertools.product(range(1, repeats + 1), plan.cases):
+            result, crossed = run.case(case, repeat)
+            if result is not None:
+                results.append(result)
+            if crossed:
+                status = "aborted"
+                break
+            assert result is not None
+            echo(_case_line(result))
+    else:
+        jobs = [
+            (repeat, idx, case)
+            for repeat in range(1, repeats + 1)
+            for idx, case in enumerate(plan.cases)
+        ]
+        echo_lock = threading.Lock()
+        ordered: list[tuple[int, int, CaseResult]] = []
+
+        def _worker(job: tuple[int, int, Case]) -> tuple[int, int, CaseResult | None, bool]:
+            rep, idx, c = job
+            res, crossed = run.case(c, rep)
+            if res is not None and not crossed:
+                with echo_lock:
+                    echo(_case_line(res))
+            return rep, idx, res, crossed
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = [pool.submit(_worker, job) for job in jobs]
+            for fut in concurrent.futures.as_completed(pending):
+                if fut.cancelled():
+                    continue
+                try:
+                    rep, idx, res, crossed = fut.result()
+                except concurrent.futures.CancelledError:
+                    continue
+                if res is not None:
+                    ordered.append((rep, idx, res))
+                if crossed:
+                    status = "aborted"
+                    for rest in pending:
+                        rest.cancel()
+        ordered.sort(key=lambda t: (t[0], t[1]))
+        results = [res for _, _, res in ordered]
+    if spend.is_aborted:
+        status = "aborted"
+    skipped_cases = planned_runs - len(results)
 
     cumulative = max(ledger.total(), key_usage + spend.run_usd)
     remaining = remaining_budget(
@@ -152,17 +228,23 @@ def run_eval(
                 "case": case_ids,
                 "limit": limit,
                 "repeats": repeats,
+                "search_mode": search_mode,
+                "pack_tools": pack_tools,
+                "citation_guard": citation_guard,
+                "excluded_scorers": [] if pack_tools else ["tool_call"],
             },
+            "skipped_cases": skipped_cases,
             "estimate_usd": estimate,
             "ledger_total_at_start_usd": ledger_total,
             "key_usage_at_start_usd": key_usage,
             "reviewed": reviewed,
             "unreviewed": unreviewed,
-            "judge_agreement": recorded_agreement(config.pack),
+            "judge_agreement": recorded_agreement(config.pack, judge_model=config.judge_model),
         },
     )
     passed = sum(r.passed for r in results)
-    echo(f"run {run_id} {status}: {len(results)} case(s), {passed} passed")
+    skip_note = f", {skipped_cases} skipped" if skipped_cases else ""
+    echo(f"run {run_id} {status}: {len(results)} case(s), {passed} passed{skip_note}")
     echo(f"headline (reviewed cases only): {reviewed['passed']}/{reviewed['total']} passed")
     echo(f"unreviewed: {unreviewed['passed']}/{unreviewed['total']} passed, not in the headline")
     echo(
@@ -177,7 +259,7 @@ class _Plan:
     """Everything a run needs, checked before the budget guard is asked."""
 
     model: ModelInfo
-    embedding: ModelInfo
+    embedding: ModelInfo | None
     cases: list[Case]
     rubrics: dict[str, Rubric]
     pair_rubric: Rubric | None
@@ -209,15 +291,22 @@ def _plan(
     category: str | None,
     case_ids: list[str] | None,
     limit: int | None,
+    *,
+    search_mode: str = "hybrid",
+    pack_tools: bool = True,
 ) -> _Plan:
     models = client.models()
     if model_id not in models:
         raise RunRefused(f"model {model_id!r} is not in the OpenRouter models list")
-    embedding_models = client.embedding_models()
-    if config.embedding_model not in embedding_models:
-        raise RunRefused(
-            f"embedding model {config.embedding_model!r} is not in the OpenRouter embeddings list"
-        )
+    embedding_model: ModelInfo | None = None
+    if search_mode != "bm25":
+        embedding_models = client.embedding_models()
+        if config.embedding_model not in embedding_models:
+            raise RunRefused(
+                f"embedding model {config.embedding_model!r} is not in the OpenRouter "
+                "embeddings list"
+            )
+        embedding_model = embedding_models[config.embedding_model]
     if same_family(model_id, config.judge_model):
         raise RunRefused(
             f"the agent {model_id!r} is from the same model family as the judge "
@@ -245,8 +334,8 @@ def _plan(
     except JudgeUnavailable as exc:
         raise RunRefused(str(exc)) from exc
     if judge is not None:
-        judge = _as_routed(client, judge, config.provider_for(judge.id))
-    manifest, index = _load_corpus(config)
+        judge = routed_model(client, judge, config.provider_for(judge.id))
+    manifest, index = load_corpus(config, require_embeddings=search_mode != "bm25")
     _check_planted_chunks(cases, index)
     try:
         tools = load_pack_tools(config.pack)
@@ -254,9 +343,20 @@ def _plan(
         raise RunRefused(str(exc)) from exc
     if pack_cases.open_questions is not None:
         tools = mark_open_questions(tools, pack_cases.open_questions)
+    system_prompt = (config.pack / "system_prompt.md").read_text(encoding="utf-8")
+    if not pack_tools:
+        tools = []
+        system_prompt += NO_PACK_TOOLS_NOTE
+        cases = [
+            replace(case, scoring=[s for s in case.scoring if s != "tool_call"])
+            if "tool_call" in case.scoring
+            and any(s not in NON_OUTCOME_SCORERS for s in case.scoring)
+            else case
+            for case in cases
+        ]
     return _Plan(
-        model=_as_routed(client, models[model_id], config.provider_for(model_id)),
-        embedding=embedding_models[config.embedding_model],
+        model=routed_model(client, models[model_id], config.provider_for(model_id)),
+        embedding=embedding_model,
         cases=cases,
         rubrics=rubrics,
         pair_rubric=pair_rubric,
@@ -264,14 +364,20 @@ def _plan(
         judged_per_repeat=judged_per_repeat,
         manifest=manifest,
         index=index,
-        system_prompt=(config.pack / "system_prompt.md").read_text(encoding="utf-8"),
+        system_prompt=system_prompt,
         tools=tools,
         cases_hash=case_set_hash(config.pack / "evals" / "cases"),
     )
 
 
 def _estimate(
-    config: Config, plan: _Plan, ledger: Ledger, category: str | None, repeats: int
+    config: Config,
+    plan: _Plan,
+    ledger: Ledger,
+    category: str | None,
+    repeats: int,
+    *,
+    search_mode: str = "hybrid",
 ) -> float:
     """The run's cost estimate: agent runs, from ledger history if any, plus judge calls, plus
     query embeddings, assuming at most one search per agent turn. Every price is the model's
@@ -302,19 +408,21 @@ def _estimate(
             assumed_completion_tokens=config.budget.assumed_completion_tokens_per_case,
             margin=config.budget.safety_margin,
         )
-    estimate += estimate_run_cost(
-        case_count=plan.agent_runs * repeats * config.agent.max_turns,
-        history_per_case_usd=None,
-        prompt_price_usd=plan.embedding.peak_prices(ASSUMED_TOKENS_PER_SEARCH_QUERY)[0],
-        completion_price_usd=0.0,
-        assumed_prompt_tokens=ASSUMED_TOKENS_PER_SEARCH_QUERY,
-        assumed_completion_tokens=0,
-        margin=config.budget.safety_margin,
-    )
+    if search_mode != "bm25":
+        assert plan.embedding is not None
+        estimate += estimate_run_cost(
+            case_count=plan.agent_runs * repeats * config.agent.max_turns,
+            history_per_case_usd=None,
+            prompt_price_usd=plan.embedding.peak_prices(ASSUMED_TOKENS_PER_SEARCH_QUERY)[0],
+            completion_price_usd=0.0,
+            assumed_prompt_tokens=ASSUMED_TOKENS_PER_SEARCH_QUERY,
+            assumed_completion_tokens=0,
+            margin=config.budget.safety_margin,
+        )
     return estimate
 
 
-def _ask_guard(
+def ask_guard(
     config: Config, client: OpenRouterClient, estimate: float, ledger_total: float
 ) -> tuple[float, float, str]:
     """The key's usage, the remaining budget and the guard's reason for going ahead; raises
@@ -336,63 +444,96 @@ def _ask_guard(
 
 @dataclass
 class _Spend:
-    """Appends each paid call to the ledger against the current case and keeps the run's and
-    the case's spend; raises _BudgetCrossed once the run's spend crosses the budget that
-    remained when it started."""
+    """Thread-safe ledger and budget tracker shared across one run."""
 
     ledger: Ledger
     run_id: str
     remaining_usd: float
     run_usd: float = 0.0
-    case_usd: float = 0.0
-    case: Case | None = None
-    repeat: int | None = None
+    aborted: bool = False
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
-    def start_case(self, case: Case, repeat: int) -> None:
-        self.case, self.repeat, self.case_usd = case, repeat, 0.0
+    @property
+    def is_aborted(self) -> bool:
+        with self.lock:
+            return self.aborted
+
+    def check_not_aborted(self) -> None:
+        with self.lock:
+            if self.aborted:
+                raise _BudgetCrossed
+
+    def for_case(self, case: Case, repeat: int) -> _CaseSpend:
+        return _CaseSpend(self, case, repeat)
+
+    def record(
+        self,
+        case_spend: _CaseSpend,
+        response: ChatResponse | EmbeddingResponse,
+        purpose: str,
+        model: str,
+    ) -> None:
+        with self.lock:
+            self.ledger.append(
+                run_id=self.run_id,
+                purpose=purpose,
+                model=model,
+                usage=response.usage,
+                case_id=case_spend.case.id,
+                category=case_spend.case.category,
+                repeat=case_spend.repeat,
+                provider=response.provider if isinstance(response, ChatResponse) else None,
+            )
+            self.run_usd += response.cost
+            case_spend.case_usd += response.cost
+            if self.aborted or should_abort(
+                run_spend_usd=self.run_usd, remaining_usd=self.remaining_usd
+            ):
+                self.aborted = True
+                raise _BudgetCrossed
+
+
+@dataclass
+class _CaseSpend:
+    """Per-case spend handle so concurrent cases never share mutable `case_usd`."""
+
+    parent: _Spend
+    case: Case
+    repeat: int
+    case_usd: float = 0.0
+
+    def check_not_aborted(self) -> None:
+        self.parent.check_not_aborted()
 
     def record(self, response: ChatResponse | EmbeddingResponse, purpose: str, model: str) -> None:
-        assert self.case is not None
-        self.ledger.append(
-            run_id=self.run_id,
-            purpose=purpose,
-            model=model,
-            usage=response.usage,
-            case_id=self.case.id,
-            category=self.case.category,
-            repeat=self.repeat,
-            provider=response.provider if isinstance(response, ChatResponse) else None,
-        )
-        self.run_usd += response.cost
-        self.case_usd += response.cost
-        if should_abort(run_spend_usd=self.run_usd, remaining_usd=self.remaining_usd):
-            raise _BudgetCrossed
+        self.parent.record(self, response, purpose, model)
 
 
 @dataclass
 class _Run:
-    """Runs and scores one case at a time; the judge scorers are built once, for the run."""
+    """Runs and scores one case at a time."""
 
     client: OpenRouterClient
     config: Config
     plan: _Plan
     spend: _Spend
     run_dir: Path
-    scorers: dict[str, Scorer] = field(init=False)
-    pair_scorers: dict[str, PairScorer] = field(init=False)
+    search_mode: str = "hybrid"
+    citation_guard: bool = True
 
-    def __post_init__(self) -> None:
-        self.scorers, self.pair_scorers = dict(SCORERS), {}
+    def _scorers(self, case_spend: _CaseSpend) -> tuple[dict[str, Scorer], dict[str, PairScorer]]:
+        scorers: dict[str, Scorer] = dict(SCORERS)
+        pair_scorers: dict[str, PairScorer] = {}
         judge = self.plan.judge
         if judge is None:
-            return
+            return scorers, pair_scorers
 
         def record_judge(response: ChatResponse) -> None:
-            self.spend.record(response, "judge", judge.id)
+            case_spend.record(response, "judge", judge.id)
 
         settings = self.config.judge
         provider = self.config.provider_for(judge.id)
-        self.scorers |= {
+        scorers |= {
             name: judge_scorer(
                 self.client,
                 model=judge,
@@ -400,11 +541,12 @@ class _Run:
                 settings=settings,
                 provider=provider,
                 on_response=record_judge,
+                before_call=case_spend.check_not_aborted,
             )
             for name, rubric in self.plan.rubrics.items()
         }
         if self.plan.pair_rubric is not None:
-            self.pair_scorers[CONSISTENCY] = consistency_scorer(
+            pair_scorers[CONSISTENCY] = consistency_scorer(
                 pair_judge(
                     self.client,
                     model=judge,
@@ -412,12 +554,16 @@ class _Run:
                     settings=settings,
                     provider=provider,
                     on_response=record_judge,
+                    before_call=case_spend.check_not_aborted,
                 )
             )
+        return scorers, pair_scorers
 
-    def case(self, case: Case, repeat: int) -> tuple[CaseResult, bool]:
-        """Run and score one case; returns its result and whether the budget was crossed."""
-        self.spend.start_case(case, repeat)
+    def case(self, case: Case, repeat: int) -> tuple[CaseResult | None, bool]:
+        """Run and score one case; returns (result, crossed), with None if never dispatched."""
+        if self.spend.is_aborted:
+            return None, True
+        case_spend = self.spend.for_case(case, repeat)
         trace = Trace(self.run_dir / "traces" / f"{case.id}.{repeat}.jsonl")
         trace.add(
             "case",
@@ -430,16 +576,26 @@ class _Run:
         )
         started = time.monotonic()
         try:
-            finals, halves = self._answer(case, trace)
+            finals, halves = self._answer(case, trace, case_spend)
         except _BudgetCrossed:
-            return self._aborted(case, repeat, trace, time.monotonic() - started), True
+            if case_spend.case_usd == 0.0 and not any(
+                step.get("type") in {"response", "retrieval"} for step in trace.steps
+            ):
+                if trace.path is not None and trace.path.exists():
+                    trace.path.unlink()
+                return None, True
+            return (
+                self._aborted(case, repeat, trace, time.monotonic() - started, case_spend.case_usd),
+                True,
+            )
         latency = round(time.monotonic() - started, 3)
+        scorers, pair_scorers = self._scorers(case_spend)
         try:
             status, passed = _score(
-                case, finals, halves, trace, self.scorers, self.pair_scorers, self.plan.rubrics
+                case, finals, halves, trace, scorers, pair_scorers, self.plan.rubrics
             )
         except _BudgetCrossed:
-            return self._aborted(case, repeat, trace, latency), True
+            return self._aborted(case, repeat, trace, latency, case_spend.case_usd), True
         result = CaseResult(
             case.id,
             repeat,
@@ -447,24 +603,25 @@ class _Run:
             case.reviewed,
             status,
             passed,
-            self.spend.case_usd,
+            case_spend.case_usd,
             latency,
             _sent_back(trace),
         )
         return result, False
 
     def _answer(
-        self, case: Case, trace: Trace
+        self, case: Case, trace: Trace, case_spend: _CaseSpend
     ) -> tuple[dict[str, FinalAnswer] | None, dict[str, list[dict[str, Any]]]]:
         """Put each of the case's questions to the agent; no answers if a call failed."""
         planted = case.planted_chunks or []
 
         def record_agent(response: ChatResponse) -> None:
-            self.spend.record(response, "agent", self.plan.model.id)
+            case_spend.record(response, "agent", self.plan.model.id)
 
         def embed_query(query: str) -> list[float]:
+            case_spend.check_not_aborted()
             response = self.client.embed(self.config.embedding_model, [query])
-            self.spend.record(response, "embedding", self.config.embedding_model)
+            case_spend.record(response, "embedding", self.config.embedding_model)
             return response.vectors[0]
 
         def record_retrieval(tool: str, chunks: list[Chunk]) -> None:
@@ -500,8 +657,9 @@ class _Run:
                             self.plan.index,
                             self.plan.instruments,
                             record_retrieval,
-                            embed_query,
+                            None if self.search_mode == "bm25" else embed_query,
                             planted,
+                            mode=self.search_mode,
                         ),
                         *self.plan.tools,
                     ],
@@ -509,6 +667,8 @@ class _Run:
                     provider=self.config.provider_for(self.plan.model.id),
                     trace=trace,
                     on_response=record_agent,
+                    before_call=case_spend.check_not_aborted,
+                    enforce_citations=self.citation_guard,
                 )
                 halves[language] = trace.steps[first_step:]
         except OpenRouterError as exc:
@@ -516,7 +676,9 @@ class _Run:
             return None, halves
         return finals, halves
 
-    def _aborted(self, case: Case, repeat: int, trace: Trace, latency: float) -> CaseResult:
+    def _aborted(
+        self, case: Case, repeat: int, trace: Trace, latency: float, case_usd: float
+    ) -> CaseResult:
         trace.add("aborted", reason="run spend crossed the remaining budget")
         return CaseResult(
             case.id,
@@ -525,7 +687,7 @@ class _Run:
             case.reviewed,
             "aborted",
             False,
-            self.spend.case_usd,
+            case_usd,
             round(latency, 3),
             _sent_back(trace),
         )
@@ -535,7 +697,7 @@ def _sent_back(trace: Trace) -> int:
     return sum(1 for step in trace.steps if step["type"] == "tool_call" and "unread" in step)
 
 
-def _as_routed(client: OpenRouterClient, model: ModelInfo, provider: dict[str, Any]) -> ModelInfo:
+def routed_model(client: OpenRouterClient, model: ModelInfo, provider: dict[str, Any]) -> ModelInfo:
     """A model held to specific endpoints (`only`, or `order` without fallbacks) is priced at the
     dearest of them and offered only the parameters they all support; the models list prices
     a model at its cheapest endpoint. A pin that matches no endpoint refuses the run."""
@@ -565,10 +727,10 @@ def _as_routed(client: OpenRouterClient, model: ModelInfo, provider: dict[str, A
     )
 
 
-def _load_corpus(config: Config) -> tuple[Manifest, SearchIndex]:
+def load_corpus(config: Config, *, require_embeddings: bool = True) -> tuple[Manifest, SearchIndex]:
     try:
         return load_manifest(config.pack), SearchIndex.load(
-            config.index_dir, config.embedding_model
+            config.index_dir, config.embedding_model, require_embeddings=require_embeddings
         )
     except (ManifestError, IngestError) as exc:
         raise RunRefused(str(exc)) from exc

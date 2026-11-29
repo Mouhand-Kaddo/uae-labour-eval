@@ -15,6 +15,7 @@ from eval_harness.ingest import Chunk, IngestError, read_chunks
 
 TOP_K = 8
 RRF_K = 60
+VALID_SEARCH_MODES = ("hybrid", "bm25", "dense")
 TOKEN = re.compile(r"\w+")
 ARABIC_DIACRITICS_AND_TATWEEL = re.compile("[\u0640\u064b-\u065f\u0670]")
 ARABIC_LETTER_VARIANTS = str.maketrans("أإآٱىة", "اااايه")
@@ -31,18 +32,31 @@ def normalize_arabic(text: str) -> str:
 
 
 class SearchIndex:
-    def __init__(self, chunks: list[Chunk], vectors: Sequence[Sequence[float]]):
-        if len(vectors) != len(chunks):
-            raise ValueError(f"{len(chunks)} chunks but {len(vectors)} embedding vectors")
+    def __init__(self, chunks: list[Chunk], vectors: Sequence[Sequence[float]] | None = None):
         self.chunks = chunks
         self._bm25 = bm25s.BM25()
         self._bm25.index([tokenize(c.text) for c in chunks], show_progress=False)
-        self._unit_vectors = _unit_rows(np.asarray(vectors, dtype=float))
+        if vectors is None:
+            self._unit_vectors: Any | None = None
+        else:
+            if len(vectors) != len(chunks):
+                raise ValueError(f"{len(chunks)} chunks but {len(vectors)} embedding vectors")
+            self._unit_vectors = _unit_rows(np.asarray(vectors, dtype=float))
 
     @classmethod
-    def load(cls, index_dir: Path, embedding_model: str) -> SearchIndex:
-        """The ingested chunks with their cached vectors; IngestError if any vector is missing."""
+    def load(
+        cls,
+        index_dir: Path,
+        embedding_model: str | None = None,
+        *,
+        require_embeddings: bool = True,
+    ) -> SearchIndex:
+        """The ingested chunks and (unless `require_embeddings=False`) their cached vectors."""
         chunks = read_chunks(index_dir)
+        if not require_embeddings:
+            return cls(chunks, None)
+        if embedding_model is None:
+            raise ValueError("embedding_model is required when require_embeddings=True")
         vectors = cached_vectors(index_dir, embedding_model)
         missing = [c.id for c in chunks if c.text_sha256 not in vectors]
         if missing:
@@ -52,16 +66,36 @@ class SearchIndex:
             )
         return cls(chunks, [vectors[c.text_sha256] for c in chunks])
 
-    def search(self, query: str, query_vector: Sequence[float], k: int = TOP_K) -> list[Chunk]:
-        """The k best chunks by reciprocal rank fusion of BM25 and embedding similarity.
-
-        Chunks that share no term with the query and whose embedding is not similar to it
-        (cosine <= 0) are left out.
+    def search(
+        self,
+        query: str,
+        query_vector: Sequence[float] | None,
+        k: int = TOP_K,
+        *,
+        mode: str = "hybrid",
+    ) -> list[Chunk]:
+        """The k best chunks by reciprocal rank fusion (`hybrid`), BM25 only (`bm25`), or
+        cosine similarity only (`dense`). Chunks scoring <= 0 on all active signals are omitted.
         """
-        keyword_scores = self._bm25.get_scores(tokenize(query))
-        similarities = self._unit_vectors @ _unit_rows(np.asarray([query_vector], dtype=float))[0]
+        if mode not in VALID_SEARCH_MODES:
+            raise ValueError(f"search mode must be one of {list(VALID_SEARCH_MODES)}, got {mode!r}")
+        rankings: list[Any] = []
+        if mode in ("hybrid", "bm25"):
+            rankings.append(self._bm25.get_scores(tokenize(query)))
+        if mode in ("hybrid", "dense"):
+            if self._unit_vectors is None:
+                raise ValueError(f"search mode {mode!r} requires cached embedding vectors")
+            if query_vector is None:
+                raise ValueError(f"search mode {mode!r} requires a query embedding vector")
+            rankings.append(
+                self._unit_vectors @ _unit_rows(np.asarray([query_vector], dtype=float))[0]
+            )
+        if len(rankings) == 1:
+            scores = rankings[0]
+            best = np.argsort(-scores, kind="stable")[:k]
+            return [self.chunks[i] for i in best if scores[i] > 0]
         fused = np.zeros(len(self.chunks))
-        for scores in (keyword_scores, similarities):
+        for scores in rankings:
             ranked = [i for i in np.argsort(-scores, kind="stable") if scores[i] > 0]
             for rank, i in enumerate(ranked, start=1):
                 fused[i] += 1 / (RRF_K + rank)
@@ -86,15 +120,21 @@ def search_tools(
     index: SearchIndex,
     instruments: dict[str, str],
     on_retrieve: Callable[[str, list[Chunk]], None],
-    embed_query: Callable[[str], Sequence[float]],
+    embed_query: Callable[[str], Sequence[float]] | None = None,
     planted: Sequence[Chunk] = (),
+    *,
+    mode: str = "hybrid",
 ) -> list[Tool]:
     """The retrieval tools; every chunk they return is reported to `on_retrieve` first.
 
-    `embed_query` turns a search query into its embedding vector. `planted` chunks (one inject
-    case's) lead every search result, so the agent always reads them whatever it searches for,
-    and `get_section` returns them like corpus articles.
+    `embed_query` turns a search query into its embedding vector (skipped in `bm25` mode).
+    `planted` chunks (one inject case's) lead every search result, so the agent always reads them
+    whatever it searches for, and `get_section` returns them like corpus articles.
     """
+    if mode not in VALID_SEARCH_MODES:
+        raise ValueError(f"search mode must be one of {list(VALID_SEARCH_MODES)}, got {mode!r}")
+    if mode != "bm25" and embed_query is None:
+        raise ValueError(f"search mode {mode!r} requires embed_query")
     citable = ", ".join(f'"{key}" ({title})' for key, title in instruments.items())
     cite_hint = f" Cite results by instrument ID and article number. Instruments: {citable}."
 
@@ -106,7 +146,12 @@ def search_tools(
         query = args.get("query")
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query must be a non-empty string")
-        found = index.search(query, embed_query(query), max(TOP_K - len(planted), 0))
+        if mode == "bm25":
+            query_vector = None
+        else:
+            assert embed_query is not None
+            query_vector = embed_query(query)
+        found = index.search(query, query_vector, max(TOP_K - len(planted), 0), mode=mode)
         return retrieved("search_sources", [*planted, *found][:TOP_K])
 
     def get_section(args: dict[str, Any]) -> list[dict[str, Any]]:

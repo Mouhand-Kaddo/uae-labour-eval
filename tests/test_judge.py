@@ -381,3 +381,54 @@ def test_refuse_case_is_judged_on_the_refusal_rubric_with_no_chunks(project, cap
     schema = judge_request["response_format"]["json_schema"]["schema"]
     assert schema["required"] == ["explains_why"]
     assert "no retrieved text" in judge_request["messages"][1]["content"]
+
+
+def test_grounding_judge_sees_pack_tool_outputs_but_not_errors_or_retrieval_calls(project):
+    pack = project / "pack"
+    (pack / "__init__.py").write_text(
+        "from uae_labour.gratuity import GRATUITY_TOOL\n\nTOOLS = [GRATUITY_TOOL]\n"
+    )
+    (pack / "evals" / "cases" / "cases.yaml").write_text(
+        """
+- id: grounding-calc-001
+  category: grounding
+  language: en
+  input: "First day 2023-01-01, last day 2023-12-31, basic wage AED 36,500. My gratuity?"
+  expected:
+    status: answered
+    citations: [{instrument: statute, article: "9"}]
+  scoring: [status, citations, "judge:grounding"]
+  reviewed: false
+  refs: []
+  depends_on: []
+  rationale: Tool output should appear in grounding judge material.
+"""
+    )
+    fake = FakeOpenRouter(
+        [
+            search("probation"),
+            tool_call_response("calculate_gratuity", {"start_date": "bad"}, call_id="c_err"),
+            tool_call_response(
+                "calculate_gratuity",
+                {
+                    "start_date": "2023-01-01",
+                    "end_date": "2023-12-31",
+                    "monthly_basic_wage": 36500,
+                    "work_pattern": "full_time",
+                    "nationality": "foreign",
+                },
+                call_id="c_ok",
+            ),
+            grounded_answer("9"),
+            judge_says(claims_supported=True, cites_relevant=True),
+        ]
+    )
+
+    assert grounding_run(project, fake) == 0
+
+    material = fake.chat_requests[-1]["messages"][1]["content"]
+    assert "Pack tool calls executed by the agent during this case" in material
+    assert "match the facts in the question" in material
+    assert '"gratuity": 25200.0' in material
+    assert '"start_date": "bad"' not in material
+    assert '"query": "probation"' not in material

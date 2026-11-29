@@ -1,6 +1,11 @@
 import pytest
 
-from eval_harness.report_stats import percentile, report_numbers, wilson_interval
+from eval_harness.report_stats import (
+    paired_comparison,
+    percentile,
+    report_numbers,
+    wilson_interval,
+)
 
 
 @pytest.mark.parametrize(
@@ -154,3 +159,91 @@ def test_flaky_cases_are_those_that_both_pass_and_fail_across_repeats():
     flaky = report_numbers(results).flaky
 
     assert [(f.case_id, f.passed, f.runs) for f in flaky] == [("calc-1", 2, 3)]
+
+
+def test_pass_pow_k_tracks_cases_passing_every_repeat():
+    results = [
+        result("calc-1", "calc", True, repeat=1),
+        result("calc-1", "calc", True, repeat=2),
+        result("calc-2", "calc", True, repeat=1),
+        result("calc-2", "calc", False, repeat=2),
+    ]
+
+    numbers = report_numbers(results)
+
+    [calc] = numbers.headline
+    assert calc.rate == pytest.approx(0.75)
+    assert calc.pass_all == 1
+    assert calc.repeats == 2
+    assert calc.pass_pow_k == pytest.approx(0.5)
+
+
+def test_paired_comparison_computes_deterministic_ci_and_exact_mcnemar_p():
+    a = [result(f"c-{i}", "calc", False) for i in range(10)]
+    b = [result(f"c-{i}", "calc", True) for i in range(10)]
+
+    diff = paired_comparison(a, b, category="calc")
+
+    assert diff is not None
+    assert diff.n_shared == 10
+    assert diff.delta == pytest.approx(1.0)
+    assert (diff.ci_low, diff.ci_high) == pytest.approx((1.0, 1.0))
+    assert diff.p_value == pytest.approx(2 / 1024)
+    assert diff.test_name == "McNemar"
+
+
+def test_pass_pow_k_uses_planned_repeats_and_excludes_partial_cases():
+    results = [
+        result("calc-1", "calc", True, repeat=1),
+        result("calc-1", "calc", True, repeat=2),
+        result("calc-2", "calc", True, repeat=1),
+    ]
+
+    numbers = report_numbers(results, planned_repeats=2)
+
+    [calc] = numbers.headline
+    assert calc.repeats == 2
+    assert calc.n == 2
+    assert calc.pass_pow_k_n == 1
+    assert calc.pass_all == 1
+    assert calc.pass_pow_k == pytest.approx(1.0)
+    assert calc.pass_pow_k_interval == pytest.approx(wilson_interval(1, 1))
+
+
+def test_strict_paired_comparison_rejects_mismatched_repeat_counts_and_labels_sign_test():
+    rep2_a = [
+        result("c-1", "calc", True, repeat=1),
+        result("c-1", "calc", False, repeat=2),
+    ]
+    rep2_b = [
+        result("c-1", "calc", True, repeat=1),
+        result("c-1", "calc", True, repeat=2),
+    ]
+    rep3_b = [
+        result("c-1", "calc", True, repeat=1),
+        result("c-1", "calc", True, repeat=2),
+        result("c-1", "calc", True, repeat=3),
+    ]
+
+    assert paired_comparison(rep2_a, rep3_b, strict_repeats=True) is None
+    mean_diff = paired_comparison(rep2_a, rep2_b, strict_repeats=False)
+    assert mean_diff is not None and mean_diff.test_name == "sign"
+    strict_diff = paired_comparison(rep2_a, rep2_b, strict_repeats=True)
+    assert strict_diff is not None and strict_diff.test_name == "McNemar"
+
+
+def test_aborted_repeat_is_excluded_from_pass_pow_k_completion():
+    aborted_run = [
+        result("c-1", "calc", True, repeat=1),
+        {**result("c-1", "calc", False, repeat=2), "status": "aborted"},
+    ]
+    complete_run = [
+        result("c-1", "calc", True, repeat=1),
+        result("c-1", "calc", True, repeat=2),
+    ]
+
+    numbers = report_numbers(aborted_run, planned_repeats=2)
+    [calc] = numbers.headline
+    assert calc.pass_pow_k_n == 0
+    assert calc.pass_pow_k is None
+    assert paired_comparison(aborted_run, complete_run, strict_repeats=True) is None

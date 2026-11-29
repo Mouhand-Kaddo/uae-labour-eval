@@ -232,3 +232,40 @@ def test_tokenize_normalises_arabic_spelling_variants():
 
 def test_tokenize_casefolds_english():
     assert tokenize("Basic WAGE, Art 51") == ["basic", "wage", "art", "51"]
+
+
+def test_search_modes_bm25_and_dense_isolate_signals():
+    keyword_only = chunk("1", 1, "wage")
+    embedding_only = chunk("2", 1, "salary")
+    index = SearchIndex([keyword_only, embedding_only], [[0.0, 1.0], [1.0, 0.0]])
+
+    assert ids(index.search("wage", None, mode="bm25")) == ["statute:en:1:1"]
+    assert ids(index.search("wage", [1.0, 0.0], mode="dense")) == ["statute:en:2:1"]
+
+    embed_calls: list[str] = []
+    tools_bm25 = {
+        t.name: t
+        for t in search_tools(
+            index,
+            INSTRUMENTS,
+            lambda *_: None,
+            lambda q: embed_calls.append(q) or [1.0, 0.0],
+            mode="bm25",
+        )
+    }
+    res = tools_bm25["search_sources"].run({"query": "wage"})
+    assert [r["id"] for r in res] == ["statute:en:1:1"]
+    assert embed_calls == []
+
+
+def test_search_index_loads_without_vectors_when_embeddings_not_required(tmp_path):
+    from eval_harness.ingest import write_chunks
+
+    write_chunks([chunk("1", 1, "wage payment rules"), chunk("2", 1, "annual leave")], tmp_path)
+
+    bm25_index = SearchIndex.load(tmp_path, require_embeddings=False)
+    assert ids(bm25_index.search("wage", None, mode="bm25")) == ["statute:en:1:1"]
+    with pytest.raises(ValueError, match="cached embedding vectors"):
+        bm25_index.search("wage", [1.0, 0.0], mode="dense")
+    with pytest.raises(ValueError, match="cached embedding vectors"):
+        bm25_index.search("wage", [1.0, 0.0], mode="hybrid")

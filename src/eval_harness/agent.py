@@ -50,6 +50,8 @@ def run_agent(
     provider: dict[str, Any],
     trace: Trace,
     on_response: Callable[[ChatResponse], None],
+    before_call: Callable[[], None] | None = None,
+    enforce_citations: bool = True,
 ) -> FinalAnswer:
     """Run one case. Returns the final answer, or `FinalAnswer.limit()` when a cap is hit."""
     tools_by_name = {tool.name: tool for tool in tools}
@@ -58,8 +60,12 @@ def run_agent(
     first_step = len(trace.steps)
 
     for turn in range(1, settings.max_turns + 1):
+        if before_call is not None:
+            before_call()
         payload = {**stable_prefix, "messages": [*stable_prefix["messages"], *messages]}
         trace.add("request", turn=turn, payload=payload)
+        if before_call is not None:
+            before_call()
         started = time.monotonic()
         response = client.chat(payload)
         trace.add(
@@ -90,7 +96,11 @@ def run_agent(
                 arguments = json.loads(arguments or "{}")
                 if name == "final_answer":
                     final = parse_final_answer(arguments)
-                    unread = _unread_citations(final, trace.steps[first_step:])
+                    unread = (
+                        _unread_citations(final, trace.steps[first_step:])
+                        if enforce_citations
+                        else []
+                    )
                     if not unread:
                         trace.add("final_answer", turn=turn, **asdict(final))
                         return final

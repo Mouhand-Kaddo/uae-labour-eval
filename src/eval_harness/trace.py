@@ -20,14 +20,16 @@ def retrieved_articles(steps: Iterable[Mapping[str, Any]]) -> set[str]:
 
 
 class Trace:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path | None = None):
         self.path = path
         self.steps: list[dict[str, Any]] = []
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("", encoding="utf-8")
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("", encoding="utf-8")
 
     def add(self, step_type: str, **fields: Any) -> None:
         step = {"type": step_type, **fields}
         self.steps.append(step)
-        with self.path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(step, ensure_ascii=False, default=str) + "\n")
+        if self.path is not None:
+            with self.path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(step, ensure_ascii=False, default=str) + "\n")

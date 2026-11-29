@@ -383,3 +383,46 @@ def test_report_refuses_a_missing_or_broken_run(project, capsys):
     (project / "runs" / "bad-trace" / "traces" / "calc-1.1.jsonl").write_text("[1, 2]\n")
     assert report(project, "bad-trace") == 2
     assert "calc-1.1.jsonl" in capsys.readouterr().err
+
+
+def test_report_rejects_unsafe_case_id_or_non_int_repeat_and_renders_pass_pow_k_interval(
+    project, capsys
+):
+    bad_rep = project / "runs" / "bad-repeat"
+    (bad_rep / "traces").mkdir(parents=True)
+    bad_case = {
+        "case_id": "calc-1",
+        "repeat": '<a href="x">',
+        "category": "calc",
+        "reviewed": True,
+        "status": "answered",
+        "passed": False,
+        "cost_usd": 0.01,
+        "latency_s": 1.0,
+    }
+    (bad_rep / "summary.json").write_text(json.dumps({"cases": [bad_case]}))
+    assert report(project, "bad-repeat") == 2
+    assert "positive integer" in capsys.readouterr().err
+
+    bad_id = project / "runs" / "bad-id"
+    (bad_id / "traces").mkdir(parents=True)
+    (bad_id / "summary.json").write_text(
+        json.dumps({"cases": [bad_case | {"case_id": "../pwn", "repeat": 1}]})
+    )
+    assert report(project, "bad-id") == 2
+    assert "invalid case_id" in capsys.readouterr().err
+
+    write_run(
+        project / "runs" / "rep-run",
+        [
+            fixture_case("calc-1", "calc", True, repeat=1),
+            fixture_case("calc-1", "calc", True, repeat=2),
+            fixture_case("calc-2", "calc", True, repeat=1),
+        ],
+        selection={"repeats": 2},
+    )
+    assert report(project, "rep-run") == 0
+    scores_html = section(
+        (project / "runs" / "rep-run" / "report" / "index.html").read_text(), "scores"
+    )
+    assert "100% (21%–100%) [1/2]" in scores_html

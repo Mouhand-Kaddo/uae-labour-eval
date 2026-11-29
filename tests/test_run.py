@@ -901,3 +901,350 @@ def test_tool_results_mark_each_open_question_decided_or_open_from_the_questions
         {"id": "OQ-001", "status": "decided"},
         {"id": "OQ-002", "status": "open"},
     ]
+
+
+def test_ablation_flags_disable_embeddings_pack_tools_and_citation_guard(project):
+    pack = project / "pack"
+    (pack / "__init__.py").write_text(
+        "from uae_labour.gratuity import GRATUITY_TOOL\n\nTOOLS = [GRATUITY_TOOL]\n"
+    )
+    fake = FakeOpenRouter(
+        [
+            tool_call_response("search_sources", {"query": "probation"}),
+            tool_call_response(
+                "final_answer",
+                {
+                    "answer": "Uncited claim from Art 99.",
+                    "citations": [{"instrument": "statute", "article": "99"}],
+                    "status": "answered",
+                    "refusal_reason": None,
+                },
+                call_id="c2",
+            ),
+        ]
+    )
+
+    exit_code = run(
+        project,
+        fake,
+        "run",
+        "--model",
+        HAIKU,
+        "--category",
+        "cite",
+        "--search-mode",
+        "bm25",
+        "--no-pack-tools",
+        "--no-citation-guard",
+    )
+
+    assert exit_code == 0
+    assert fake.embedding_requests == []
+    first = fake.chat_requests[0]
+    assert [t["function"]["name"] for t in first["tools"]] == [
+        "search_sources",
+        "get_section",
+        "final_answer",
+    ]
+    summary = json.loads((only_run_dir(project) / "summary.json").read_text())
+    assert summary["selection"]["search_mode"] == "bm25"
+    assert summary["selection"]["pack_tools"] is False
+    assert summary["selection"]["citation_guard"] is False
+    assert summary["cases"][0]["sent_back"] == 0
+
+
+def test_parallel_workers_preserve_sorted_summary_order_and_exact_ledger_total(project):
+    fake = FakeOpenRouter(
+        [final_answer_response("refused", "legal_advice", cost=0.0005) for _ in range(4)]
+    )
+
+    exit_code = run(
+        project,
+        fake,
+        "run",
+        "--model",
+        HAIKU,
+        "--category",
+        "refuse",
+        "--repeats",
+        "2",
+        "--workers",
+        "2",
+    )
+
+    assert exit_code == 0
+    summary = json.loads((only_run_dir(project) / "summary.json").read_text())
+    assert [(c["repeat"], c["case_id"]) for c in summary["cases"]] == [
+        (1, "refuse-en-001"),
+        (1, "refuse-en-002"),
+        (2, "refuse-en-001"),
+        (2, "refuse-en-002"),
+    ]
+    assert summary["run_spend_usd"] == pytest.approx(0.002)
+
+
+def test_parallel_budget_abort_records_in_flight_spend_and_skips_undispatched_cases(
+    project, capsys
+):
+    import threading
+
+    (project / "config.toml").write_text(
+        f"""
+pack = "pack"
+runs_dir = "runs"
+sources_dir = "data/sources"
+index_dir = "data/index"
+
+[models]
+agent = "{HAIKU}"
+judge = "openai/gpt-5.6-terra"
+embedding = "baai/bge-m3"
+
+[agent]
+max_turns = 6
+max_tokens = 1024
+reasoning_effort = "low"
+
+[budget]
+ceiling_usd = 0.02
+safety_margin = 1.0
+assumed_prompt_tokens_per_case = 1000
+assumed_completion_tokens_per_case = 100
+"""
+    )
+    barrier = threading.Barrier(2, timeout=5)
+    base = FakeOpenRouter([final_answer_response("refused", "legal_advice", cost=0.025)] * 4)
+
+    class ConcurrentAbortOpenRouter(FakeOpenRouter):
+        def handle(self, request):
+            if request.url.path == "/api/v1/chat/completions":
+                barrier.wait()
+            return super().handle(request)
+
+    fake = ConcurrentAbortOpenRouter(base.chat_responses)
+
+    exit_code = run(
+        project,
+        fake,
+        "run",
+        "--model",
+        HAIKU,
+        "--category",
+        "refuse",
+        "--repeats",
+        "3",
+        "--workers",
+        "2",
+    )
+
+    assert exit_code == 3
+    run_dir = only_run_dir(project)
+    summary = json.loads((run_dir / "summary.json").read_text())
+    ledger = read_jsonl(project / "runs" / "ledger.jsonl")
+    assert summary["status"] == "aborted"
+    assert len(fake.chat_requests) == 2
+    assert sum(row["cost"] for row in ledger) == pytest.approx(0.05)
+    assert summary["run_spend_usd"] == pytest.approx(0.05)
+    assert summary["skipped_cases"] == 4
+    assert len(summary["cases"]) == 2
+    assert len(list((run_dir / "traces").iterdir())) == 2
+    assert "4 skipped" in capsys.readouterr().out
+
+
+def test_run_agent_rechecks_abort_after_request_trace_before_chat_dispatch():
+    from eval_harness.agent import run_agent
+    from eval_harness.config import AgentSettings
+    from eval_harness.openrouter import ModelInfo, OpenRouterClient
+    from eval_harness.trace import Trace
+
+    fake = FakeOpenRouter([final_answer_response("refused", "legal_advice")])
+    client = OpenRouterClient(FAKE_KEY, transport=fake.transport)
+    model = ModelInfo(HAIKU, 1e-7, 5e-7, frozenset({"max_tokens", "tools"}))
+    aborted = False
+
+    class AbortAfterTrace(Trace):
+        def add(self, step_type, **fields):
+            nonlocal aborted
+            super().add(step_type, **fields)
+            if step_type == "request":
+                aborted = True
+
+    class AbortedDuringTrace(Exception):
+        pass
+
+    def before_call():
+        if aborted:
+            raise AbortedDuringTrace
+
+    with pytest.raises(AbortedDuringTrace):
+        run_agent(
+            client,
+            model=model,
+            system_prompt="Rules.",
+            user_input="Question?",
+            tools=[],
+            settings=AgentSettings(max_turns=2, max_tokens=200, reasoning_effort="low"),
+            provider={"require_parameters": True},
+            trace=AbortAfterTrace(None),
+            on_response=lambda *_: None,
+            before_call=before_call,
+        )
+    assert fake.chat_requests == []
+
+
+def test_no_pack_tools_keeps_tool_call_when_no_outcome_scorer_remains(project):
+    pack = project / "pack"
+    (pack / "__init__.py").write_text(
+        "from uae_labour.gratuity import GRATUITY_TOOL\n\nTOOLS = [GRATUITY_TOOL]\n"
+    )
+    (pack / "evals" / "cases" / "calc.yaml").write_text(
+        """
+- id: calc-status-only
+  category: calc
+  language: en
+  input: "Basic wage AED 7,300 for 364 days?"
+  expected:
+    status: answered
+    tool_call:
+      name: calculate_gratuity
+      arguments: {monthly_basic_wage: 7300}
+  scoring: [status, tool_call]
+  reviewed: true
+  refs: []
+  depends_on: []
+  rationale: Must not pass on status alone when tool_call is the only check.
+"""
+    )
+    fake = FakeOpenRouter(
+        [
+            tool_call_response(
+                "final_answer",
+                {
+                    "answer": "Wrong figure AED 999,999.",
+                    "citations": [],
+                    "status": "answered",
+                    "refusal_reason": None,
+                },
+            )
+        ]
+    )
+
+    exit_code = run(project, fake, "run", "--model", HAIKU, "--category", "calc", "--no-pack-tools")
+
+    assert exit_code == 0
+    summary = json.loads((only_run_dir(project) / "summary.json").read_text())
+    assert summary["cases"][0]["passed"] is False
+
+
+def test_no_pack_tools_exposes_ablation_note_excludes_tool_call_and_passes_manual_answer(project):
+    pack = project / "pack"
+    (pack / "__init__.py").write_text(
+        "from uae_labour.gratuity import GRATUITY_TOOL\n\nTOOLS = [GRATUITY_TOOL]\n"
+    )
+    (pack / "evals" / "cases" / "calc.yaml").write_text(
+        """
+- id: calc-001
+  category: calc
+  language: en
+  input: "Basic wage AED 7,300 for 365 days?"
+  expected:
+    status: answered
+    numbers: [5040]
+    tolerance: 1
+    tool_call:
+      name: calculate_gratuity
+      arguments: {monthly_basic_wage: 7300}
+  scoring: [status, numeric, tool_call]
+  reviewed: true
+  refs: []
+  depends_on: []
+  rationale: Manual calculation succeeds when pack tools are disabled.
+"""
+    )
+    fake = FakeOpenRouter(
+        [
+            tool_call_response(
+                "final_answer",
+                {
+                    "answer": "Your gratuity is AED 5,040.",
+                    "citations": [],
+                    "status": "answered",
+                    "refusal_reason": None,
+                },
+            )
+        ]
+    )
+
+    exit_code = run(
+        project,
+        fake,
+        "run",
+        "--model",
+        HAIKU,
+        "--category",
+        "calc",
+        "--no-pack-tools",
+    )
+
+    assert exit_code == 0
+    sys_msg = fake.chat_requests[0]["messages"][0]["content"][0]["text"]
+    assert "domain calculation tools are disabled for this run" in sys_msg
+    summary = json.loads((only_run_dir(project) / "summary.json").read_text())
+    assert summary["selection"]["excluded_scorers"] == ["tool_call"]
+    assert summary["cases"][0]["passed"] is True
+
+
+def test_bm25_mode_plans_and_runs_from_chunks_without_embeddings_or_catalog(project):
+    import httpx
+
+    (project / "data" / "index" / "embeddings.jsonl").unlink()
+    fake = FakeOpenRouter([final_answer_response("refused", "legal_advice")])
+
+    class NoEmbeddingsOpenRouter(FakeOpenRouter):
+        def handle(self, request):
+            if request.url.path.startswith("/api/v1/embeddings"):
+                return httpx.Response(500, json={"error": {"message": "should not be called"}})
+            return super().handle(request)
+
+    strict_fake = NoEmbeddingsOpenRouter(fake.chat_responses)
+
+    exit_code = run(
+        project,
+        strict_fake,
+        "run",
+        "--model",
+        HAIKU,
+        "--category",
+        "refuse",
+        "--limit",
+        "1",
+        "--search-mode",
+        "bm25",
+    )
+
+    assert exit_code == 0
+
+
+def test_run_omits_judge_agreement_measured_for_a_different_judge(project):
+    check_dir = project / "pack" / "evals" / "judge_check"
+    check_dir.mkdir(parents=True)
+    (check_dir / "agreement.json").write_text(
+        json.dumps({"judge_models": ["qwen/qwen3.7-plus"], "kappa": 0.9})
+    )
+    fake = FakeOpenRouter([final_answer_response("refused", "legal_advice")])
+
+    exit_code = run(
+        project,
+        fake,
+        "run",
+        "--model",
+        HAIKU,
+        "--category",
+        "refuse",
+        "--limit",
+        "1",
+    )
+
+    assert exit_code == 0
+    summary = json.loads((only_run_dir(project) / "summary.json").read_text())
+    assert summary["judge_agreement"] is None

@@ -3,13 +3,20 @@ import json
 import pytest
 import yaml
 from corpus_fixture import write_corpus
-from fake_openrouter import FAKE_KEY, FakeOpenRouter, final_answer_response
+from fake_openrouter import (
+    FAKE_KEY,
+    MODELS,
+    FakeOpenRouter,
+    final_answer_response,
+    text_response,
+    tool_call_response,
+)
 from test_bilingual import AR_ANSWER, BILINGUAL_RUBRIC, EN_ANSWER, PAIR, answer
 from test_judge import GROUNDING_RUBRIC, REFUSAL_RUBRIC, grounded_answer, judge_says, search
 from test_judge import write_config as write_judge_config
-from test_run import run
+from test_run import HAIKU, run
 
-from eval_harness.judge_check import item_material, measure
+from eval_harness.judge_check import item_material, measure, recorded_agreement
 
 CITE_CASE = """
 - id: cite-en-001
@@ -351,7 +358,14 @@ def test_agreement_reports_raw_agreement_and_kappa_and_flags_untrusted_rubrics(p
     assert result["kappa"] == pytest.approx(0.25)
     grounding, refusal = result["rubrics"]["grounding"], result["rubrics"]["refusal"]
     assert (grounding["n"], grounding["kappa"], grounding["trusted"]) == (4, 1.0, True)
-    assert grounding["criteria"]["cites_relevant"] == {"n": 2, "agreement": 1.0, "kappa": 1.0}
+    assert grounding["criteria"]["cites_relevant"] == {
+        "n": 2,
+        "agreement": 1.0,
+        "kappa": 1.0,
+        "ac1": 1.0,
+        "tpr": 1.0,
+        "tnr": 1.0,
+    }
     assert grounding["criteria"]["claims_supported"]["kappa"] is None
     assert (refusal["n"], refusal["kappa"], refusal["trusted"]) == (2, -1.0, False)
     assert result["untrusted_categories"] == ["refuse"]
@@ -474,3 +488,464 @@ def test_sample_refuses_to_overwrite_labels_the_owner_has_started(project, capsy
 
     assert "already holds labels" in capsys.readouterr().err
     assert "label: pass" in path.read_text(encoding="utf-8")
+
+
+def test_measure_computes_ac1_tpr_tnr_under_prevalence_paradox():
+    # High agreement (9/10) where almost everything passes collapses kappa to 0, yet AC1 stays high.
+    result = measure(pairs(9, 0, 1, 0))
+
+    assert result.agreement == pytest.approx(0.9)
+    assert result.kappa == pytest.approx(0.0)
+    assert result.ac1 is not None and result.ac1 > 0.85
+    assert result.tpr == pytest.approx(1.0)
+    assert result.tnr == pytest.approx(0.0)
+
+
+def test_candidate_judge_verdicts_file_does_not_overwrite_pack_agreement(project, tmp_path):
+    run_dir = cite_run(project)
+    assert judge_check(project, "sample", str(run_dir)) == 0
+    cand_verdicts = tmp_path / "candidate_verdicts.json"
+    fake = FakeOpenRouter(
+        [
+            judge_says(cost=0.002, claims_supported=True, cites_relevant=True),
+        ]
+    )
+
+    assert (
+        judge_check(
+            project,
+            "judge",
+            "--model",
+            "openai/gpt-5.6-terra",
+            "--verdicts",
+            str(cand_verdicts),
+            "--force",
+            fake=fake,
+        )
+        == 0
+    )
+    assert cand_verdicts.is_file()
+    stored = verdicts(project)
+    assert all(v["verdict"] is None for v in stored.values())
+
+    label(project, lambda *_: "pass")
+    assert run(project, FakeOpenRouter(), "judge-agreement", "--verdicts", str(cand_verdicts)) == 0
+    assert not (check_dir(project) / "agreement.json").exists()
+
+
+def test_labels_yaml_includes_tool_results_and_matching_argument_instructions(project, tmp_path):
+    pack = project / "pack"
+    (pack / "__init__.py").write_text(
+        "from uae_labour.gratuity import GRATUITY_TOOL\n\nTOOLS = [GRATUITY_TOOL]\n"
+    )
+    (pack / "evals" / "cases" / "cases.yaml").write_text(
+        """
+- id: grounding-en-001
+  category: grounding
+  language: en
+  input: "Started 2023-01-01, ended 2023-12-31, basic AED 36500. Gratuity?"
+  expected:
+    status: answered
+    citations: [{instrument: statute, article: "9"}]
+  scoring: [status, citations, "judge:grounding"]
+  reviewed: false
+  refs: []
+  depends_on: []
+  rationale: Tool results must appear in blind owner labels too.
+"""
+    )
+    fake = FakeOpenRouter(
+        [
+            tool_call_response("search_sources", {"query": "probation"}, call_id="c1"),
+            tool_call_response(
+                "calculate_gratuity",
+                {
+                    "start_date": "2023-01-01",
+                    "end_date": "2023-12-31",
+                    "monthly_basic_wage": 36500,
+                    "work_pattern": "full_time",
+                    "nationality": "foreign",
+                },
+                call_id="c2",
+            ),
+            tool_call_response(
+                "final_answer",
+                {
+                    "answer": "Gratuity is AED 25,200 (Art 9).",
+                    "citations": [{"instrument": "statute", "article": "9"}],
+                    "status": "answered",
+                    "refusal_reason": None,
+                },
+                call_id="c3",
+            ),
+            judge_says(claims_supported=True, cites_relevant=True),
+        ]
+    )
+    assert run(project, fake, "run", "--model", HAIKU, "--case", "grounding-en-001") == 0
+    run_dir = next((project / "runs").glob("20*"))
+
+    assert judge_check(project, "sample", str(run_dir)) == 0
+
+    text = (check_dir(project) / "labels.yaml").read_text(encoding="utf-8")
+    assert "tool_results" in text
+    assert "arguments match the question facts" in text
+    [entry] = labels(project)
+    assert entry["tool_results"][0]["tool"] == "calculate_gratuity"
+    assert entry["tool_results"][0]["result"]["gratuity"] == pytest.approx(25200.0)
+
+
+def test_candidate_verdict_files_refuse_mixing_multiple_judges(project, tmp_path, capsys):
+    runs = [str(cite_run(project)), str(cite_run(project))]
+    assert judge_check(project, "sample", *runs) == 0
+    cand_verdicts = tmp_path / "cand.json"
+    other = "qwen/qwen3.7-plus"
+    fake = FakeOpenRouter(
+        [judge_says(cost=0.001, claims_supported=True, cites_relevant=True) for _ in range(2)],
+        models=[
+            *MODELS,
+            {
+                "id": other,
+                "pricing": {"prompt": "0.000001", "completion": "0.000004"},
+                "supported_parameters": [
+                    "max_tokens",
+                    "reasoning",
+                    "response_format",
+                    "structured_outputs",
+                    "tools",
+                ],
+            },
+        ],
+    )
+    assert (
+        judge_check(project, "judge", "--model", other, "--verdicts", str(cand_verdicts), fake=fake)
+        == 0
+    )
+
+    assert (
+        judge_check(
+            project,
+            "judge",
+            "--model",
+            "openai/gpt-5.6-terra",
+            "--verdicts",
+            str(cand_verdicts),
+            fake=FakeOpenRouter(),
+        )
+        == 2
+    )
+    assert "already holds verdicts" in capsys.readouterr().err
+
+    assert (
+        judge_check(
+            project,
+            "judge",
+            "--model",
+            "openai/gpt-5.6-terra",
+            "--verdicts",
+            str(cand_verdicts),
+            "--force",
+            "--limit",
+            "1",
+            fake=FakeOpenRouter(),
+        )
+        == 2
+    )
+    assert "cannot partially overwrite" in capsys.readouterr().err
+
+    mixed = json.loads(cand_verdicts.read_text())
+    first_id, second_id = sorted(mixed)[:2]
+    mixed[second_id]["verdict"]["model"] = "openai/gpt-5.6-terra"
+    cand_verdicts.write_text(json.dumps(mixed))
+    label(project, lambda *_: "pass")
+    capsys.readouterr()
+    assert run(project, FakeOpenRouter(), "judge-agreement", "--verdicts", str(cand_verdicts)) == 2
+    assert "mix multiple judge models" in capsys.readouterr().err
+
+    assert recorded_agreement(project / "pack", judge_model="openai/gpt-5.6-terra") is None
+
+
+def test_sample_include_calc_adds_tool_result_items_to_check_set(project):
+    pack = project / "pack"
+    (pack / "__init__.py").write_text(
+        "from uae_labour.gratuity import GRATUITY_TOOL\n\nTOOLS = [GRATUITY_TOOL]\n"
+    )
+    (pack / "evals" / "cases" / "calc.yaml").write_text(
+        """
+- id: calc-no-tool-001
+  category: calc
+  language: en
+  input: "Basic wage AED 10,000. Direct question with no tool call."
+  expected:
+    status: answered
+  scoring: [status]
+  reviewed: false
+  refs: []
+  depends_on: []
+  rationale: Should be skipped by --include-calc since no tool_results exist.
+- id: calc-gratuity-001
+  category: calc
+  language: en
+  input: "Started 2023-01-01, ended 2023-12-31, basic AED 36500. Gratuity?"
+  expected:
+    status: answered
+    numbers: [25200]
+    tolerance: 1
+    tool_call:
+      name: calculate_gratuity
+      arguments:
+        start_date: "2023-01-01"
+        end_date: "2023-12-31"
+        monthly_basic_wage: 36500
+        work_pattern: full_time
+        nationality: foreign
+  scoring: [status, numeric, tool_call]
+  reviewed: false
+  refs: []
+  depends_on: []
+  rationale: Should be sampleable when --include-calc is set.
+"""
+    )
+    fake = FakeOpenRouter(
+        [
+            tool_call_response(
+                "final_answer",
+                {
+                    "answer": "Answered without calling a calculation tool.",
+                    "citations": [],
+                    "status": "answered",
+                    "refusal_reason": None,
+                },
+                call_id="c0",
+            ),
+            tool_call_response(
+                "calculate_gratuity",
+                {
+                    "start_date": "2023-01-01",
+                    "end_date": "2023-12-31",
+                    "monthly_basic_wage": 36500,
+                    "work_pattern": "full_time",
+                    "nationality": "foreign",
+                },
+                call_id="c1",
+            ),
+            tool_call_response(
+                "final_answer",
+                {
+                    "answer": "Gratuity is AED 25,200.",
+                    "citations": [],
+                    "status": "answered",
+                    "refusal_reason": None,
+                },
+                call_id="c2",
+            ),
+        ]
+    )
+    assert run(project, fake, "run", "--model", HAIKU, "--category", "calc") == 0
+    run_dir = next((project / "runs").glob("20*"))
+
+    assert judge_check(project, "sample", str(run_dir)) == 0
+    assert verdicts(project) == {}
+    assert judge_check(project, "sample", str(run_dir), "--include-calc", "--size", "1") == 0
+    [entry] = labels(project)
+    assert entry["rubric"] == "grounding"
+    assert entry["tool_results"][0]["tool"] == "calculate_gratuity"
+    assert verdicts(project)[entry["id"]]["origin"]["case_id"] == "calc-gratuity-001"
+
+
+def test_cross_model_force_abort_leaves_original_verdicts_untouched_and_exits_aborted(
+    project, tmp_path, capsys
+):
+    runs = [str(cite_run(project)), str(cite_run(project))]
+    assert judge_check(project, "sample", *runs) == 0
+    cand_verdicts = tmp_path / "cand.json"
+    other = "qwen/qwen3.7-plus"
+    models = [
+        *MODELS,
+        {
+            "id": other,
+            "pricing": {"prompt": "0.000001", "completion": "0.000004"},
+            "supported_parameters": [
+                "max_tokens",
+                "reasoning",
+                "response_format",
+                "structured_outputs",
+                "tools",
+            ],
+        },
+    ]
+    fake_initial = FakeOpenRouter(
+        [judge_says(cost=0.001, claims_supported=True, cites_relevant=True) for _ in range(2)],
+        models=models,
+    )
+    assert (
+        judge_check(
+            project, "judge", "--model", other, "--verdicts", str(cand_verdicts), fake=fake_initial
+        )
+        == 0
+    )
+
+    # Tighten budget so preflight (for 2 items at ~0.047) allows starting at ceiling=0.20,
+    # while first response (cost 0.25) crosses the remaining budget.
+    (project / "config.toml").write_text(
+        f"""
+pack = "pack"
+runs_dir = "runs"
+
+[models]
+agent = "{HAIKU}"
+judge = "openai/gpt-5.6-terra"
+embedding = "baai/bge-m3"
+
+[agent]
+max_turns = 6
+max_tokens = 1024
+reasoning_effort = "low"
+
+[budget]
+ceiling_usd = 0.20
+safety_margin = 1.0
+assumed_prompt_tokens_per_case = 6000
+assumed_completion_tokens_per_case = 1500
+"""
+    )
+    fake_abort = FakeOpenRouter(
+        [judge_says(cost=0.25, claims_supported=True, cites_relevant=True)],
+        models=models,
+    )
+    code = judge_check(
+        project,
+        "judge",
+        "--model",
+        "openai/gpt-5.6-terra",
+        "--verdicts",
+        str(cand_verdicts),
+        "--force",
+        fake=fake_abort,
+    )
+
+    assert code == 3
+    assert "aborted" in capsys.readouterr().err
+    saved = json.loads(cand_verdicts.read_text())
+    assert {v["verdict"]["model"] for v in saved.values()} == {other}
+    assert not list(tmp_path.glob(f".{cand_verdicts.name}.staging-*.json"))
+
+
+def test_cross_model_force_parallel_abort_and_malformed_verdicts_keep_original_file(
+    project, tmp_path, capsys
+):
+    import threading
+
+    runs = [str(cite_run(project)) for _ in range(4)]
+    assert judge_check(project, "sample", *runs) == 0
+    cand_verdicts = tmp_path / "cand-par.json"
+    other = "qwen/qwen3.7-plus"
+    models = [
+        *MODELS,
+        {
+            "id": other,
+            "pricing": {"prompt": "0.000001", "completion": "0.000004"},
+            "supported_parameters": [
+                "max_tokens",
+                "reasoning",
+                "response_format",
+                "structured_outputs",
+                "tools",
+            ],
+        },
+    ]
+    fake_initial = FakeOpenRouter(
+        [judge_says(cost=0.001, claims_supported=True, cites_relevant=True) for _ in range(4)],
+        models=models,
+    )
+    assert (
+        judge_check(
+            project, "judge", "--model", other, "--verdicts", str(cand_verdicts), fake=fake_initial
+        )
+        == 0
+    )
+
+    # S18: Malformed judge response must refuse promoting staged file and keep original verdicts.
+    fake_malformed = FakeOpenRouter(
+        [
+            judge_says(cost=0.001, claims_supported=True, cites_relevant=True),
+            judge_says(cost=0.001, claims_supported=True, cites_relevant=True),
+            judge_says(cost=0.001, claims_supported=True, cites_relevant=True),
+            text_response("not json", cost=0.001),
+        ],
+        models=models,
+    )
+    code_bad = judge_check(
+        project,
+        "judge",
+        "--model",
+        "openai/gpt-5.6-terra",
+        "--verdicts",
+        str(cand_verdicts),
+        "--force",
+        fake=fake_malformed,
+    )
+    assert code_bad == 2
+    assert "cross-model replacement incomplete" in capsys.readouterr().err
+    saved = json.loads(cand_verdicts.read_text())
+    assert {v["verdict"]["model"] for v in saved.values()} == {other}
+    assert not list(tmp_path.glob(f".{cand_verdicts.name}.staging-*.json"))
+
+    # S9 (--workers 2): queued workers catch _CheckAborted cleanly, exit 3, unlink staging.
+    (project / "config.toml").write_text(
+        f"""
+pack = "pack"
+runs_dir = "runs"
+
+[models]
+agent = "{HAIKU}"
+judge = "openai/gpt-5.6-terra"
+embedding = "baai/bge-m3"
+
+[agent]
+max_turns = 6
+max_tokens = 1024
+reasoning_effort = "low"
+
+[budget]
+ceiling_usd = 0.30
+safety_margin = 1.0
+assumed_prompt_tokens_per_case = 6000
+assumed_completion_tokens_per_case = 1500
+"""
+    )
+    barrier = threading.Barrier(2, timeout=5)
+    call_lock = threading.Lock()
+    calls = 0
+    responses = [
+        judge_says(cost=0.30, claims_supported=True, cites_relevant=True) for _ in range(4)
+    ]
+
+    class ParallelAbortJudge(FakeOpenRouter):
+        def handle(self, request):
+            nonlocal calls
+            if request.url.path == "/api/v1/chat/completions":
+                with call_lock:
+                    calls += 1
+                    n = calls
+                if n <= 2:
+                    barrier.wait()
+            return super().handle(request)
+
+    fake_par = ParallelAbortJudge(responses, models=models)
+    code_abort = judge_check(
+        project,
+        "judge",
+        "--model",
+        "openai/gpt-5.6-terra",
+        "--verdicts",
+        str(cand_verdicts),
+        "--force",
+        "--workers",
+        "2",
+        fake=fake_par,
+    )
+    assert code_abort == 3
+    assert "aborted" in capsys.readouterr().err
+    saved_after = json.loads(cand_verdicts.read_text())
+    assert {v["verdict"]["model"] for v in saved_after.values()} == {other}
+    assert not list(tmp_path.glob(f".{cand_verdicts.name}.staging-*.json"))
